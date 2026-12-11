@@ -148,9 +148,12 @@ fn grid(ui: &mut Ui, lines: &[&str], look: &Look, n: usize) {
     for (r, row) in rows.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             let plain = inline(cell, look, font_of(r), look.text).text;
-            natural[c] = natural[c].max(measure(ui, &plain, font_of(r)));
+            // A cell with **bold** text may set any word in bold: measure it that way.
+            let word_font = if cell.contains("**") { &bold } else { font_of(r) };
+            natural[c] = natural[c].max(measure(ui, &plain, word_font) + 1.0);
             for word in plain.split_whitespace() {
-                least[c] = least[c].max(measure(ui, word, font_of(r)));
+                // One pixel more, so rounding never wraps the word it was measured for.
+                least[c] = least[c].max(measure(ui, word, word_font) + 1.0);
             }
         }
     }
