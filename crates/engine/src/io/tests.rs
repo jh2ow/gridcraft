@@ -1355,3 +1355,40 @@ fn json_without_sheets_keeps_its_text_defaults() -> std::result::Result<(), Box<
     assert_eq!(wb.macros, saved.macros);
     Ok(())
 }
+
+/// Formats GridCraft recognises but can't read are refused with a message that names them,
+/// instead of opening as raw text or failing with a parser's error; look-alikes still open.
+#[test]
+fn unsupported_formats_are_named_instead_of_read_as_text() {
+    let refused = |name: &str, bytes: &[u8]| match open_bytes(name, bytes) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("{name} opened"),
+    };
+    let xml = "<?xml version=\"1.0\"?>\r\n<?mso-application progid=\"Excel.Sheet\"?>\r\n<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"><Worksheet ss:Name=\"Sheet1\"><Table><Row><Cell><Data ss:Type=\"Number\">1</Data></Cell></Row></Table></Worksheet></Workbook>";
+    for name in ["book.xml", "book.xls", "book.csv"] {
+        assert!(refused(name, xml.as_bytes()).contains("Excel 2003 XML"), "{name}");
+    }
+    // Without the processing instruction, the namespace on the root says it.
+    let bare = xml.replace("<?mso-application progid=\"Excel.Sheet\"?>", "");
+    assert!(refused("book.xml", bare.as_bytes()).contains("Excel 2003 XML"));
+
+    let dif = "TABLE\r\n0,1\r\n\"EXCEL\"\r\nVECTORS\r\n0,2\r\n\"\"\r\nTUPLES\r\n0,1\r\n\"\"\r\nDATA\r\n0,0\r\n\"\"\r\n-1,0\r\nBOT\r\n0,1.5\r\nV\r\n-1,0\r\nEOD\r\n";
+    for name in ["data.dif", "data.txt", "data"] {
+        assert!(refused(name, dif.as_bytes()).contains("(DIF)"), "{name}");
+    }
+
+    // A Numbers document: refused by its extension, and by its parts under another name.
+    let numbers = {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("Index/Document.iwa", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut z, b"\0\x01binary").unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    for name in ["sheet.numbers", "sheet.xlsx", "sheet"] {
+        assert!(refused(name, &numbers).contains("Apple Numbers"), "{name}");
+    }
+
+    // Look-alikes keep opening: a CSV whose first column is called TABLE, and an XML file that isn't a workbook.
+    assert!(open_bytes("t.csv", b"TABLE,b\n0,1\n").is_ok());
+    assert!(open_bytes("notes.txt", b"<?xml version=\"1.0\"?><notes><n>urn:schemas-microsoft-com:office:spreadsheet</n></notes>").is_ok());
+}
