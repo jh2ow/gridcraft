@@ -326,6 +326,40 @@ fn writing() {
     assert_eq!(v(&back, 3, 3), Value::text("x\ny"));
 }
 
+/// A semicolon-separated file that writes decimal commas (`1,50`, `1.234,56`) reads them as
+/// numbers; comma-separated files and semicolon files with no such evidence keep their reading.
+#[test]
+fn semicolon_files_with_decimal_commas_read_numbers() {
+    let read = |src: &str| read_csv(src.as_bytes(), &CsvOptions { delimiter: 0, ..Default::default() }).unwrap();
+    let wb = read("Item;Price;Total;Share;Count\nTea;1,50;1.234,56;12,5%;1.234\nCake;-0,75;2,25;7%;3\n");
+    let number = |r, c| match v(&wb, r, c) {
+        Value::Number(n) => n,
+        other => panic!("({r},{c}) is {other:?}"),
+    };
+    assert!((number(1, 1) - 1.5).abs() < 1e-9);
+    assert!((number(1, 2) - 1234.56).abs() < 1e-9);
+    assert!((number(1, 3) - 0.125).abs() < 1e-9);
+    // With decimal commas in the file, a dot groups thousands.
+    assert!((number(1, 4) - 1234.0).abs() < 1e-9);
+    assert!((number(2, 1) + 0.75).abs() < 1e-9);
+    assert_eq!(v(&wb, 1, 0), Value::text("Tea"));
+
+    // A comma-separated file keeps `1,234` as one number and doesn't touch quoted decimal commas.
+    let wb = read("a,b\n\"1,234\",\"1,50\"\n");
+    assert_eq!(v(&wb, 1, 0), Value::Number(1234.0));
+    assert_eq!(v(&wb, 1, 1), Value::text("1,50"));
+    // A semicolon file with a decimal point and comma separators keeps that reading.
+    let wb = read("a;b\n1,234.5;1,50\n");
+    assert_eq!(v(&wb, 1, 0), Value::Number(1234.5));
+    assert_eq!(v(&wb, 1, 1), Value::text("1,50"));
+    // `1,234` alone is no evidence of decimal commas.
+    let wb = read("a;b\n1,234;x\n");
+    assert_eq!(v(&wb, 1, 0), Value::Number(1234.0));
+    // Kept as text when asked.
+    let wb = read_csv(b"a;b\n1,50;2\n", &CsvOptions { delimiter: 0, parse_values: false, ..Default::default() }).unwrap();
+    assert_eq!(v(&wb, 1, 0), Value::text("1,50"));
+}
+
 #[test]
 fn sniffing_formats() {
     assert_eq!(sniff(b"PK\x03\x04rest"), Format::Xlsx);

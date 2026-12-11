@@ -308,6 +308,60 @@ fn read_field(field: &str, sys: DateSystem, rule: DateRule) -> Parsed {
     }
 }
 
+/// A number written with a decimal comma and optional dot thousands separators (`1,5`,
+/// `-1.234,56`, `12,5%`, `1.234`), spelled with a decimal point and comma separators instead
+/// (`1.5`, `-1,234.56`, `12.5%`, `1,234`), so typed input reads it. `None` for any other field.
+fn comma_decimal_as_point(field: &str) -> Option<String> {
+    let trimmed = field.trim();
+    let unsigned = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    let core = unsigned.strip_suffix('%').unwrap_or(unsigned);
+    let (whole, fraction) = match core.split_once(',') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (core, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if fraction.is_some_and(|f| !digits(f)) {
+        return None;
+    }
+    let mut groups = whole.split('.');
+    let first = groups.next()?;
+    let grouped = whole.contains('.');
+    if !digits(first) || (grouped && (first.len() > 3 || !groups.all(|g| g.len() == 3 && digits(g)))) {
+        return None;
+    }
+    // Plain digits are read as they always are.
+    if !grouped && fraction.is_none() {
+        return None;
+    }
+    Some(
+        trimmed
+            .chars()
+            .map(|c| match c {
+                ',' => '.',
+                '.' => ',',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
+/// Whether the sample writes numbers with a decimal comma: some field reads as a number only that
+/// way (`1,50`, `1.234,56`), and none is a number with comma separators and a decimal point
+/// (`1,234.56`). A file of fields such as `1,234` alone gives no evidence and keeps its reading.
+fn uses_comma_decimals(rows: &[Vec<String>], sys: DateSystem) -> bool {
+    let mut comma = false;
+    for field in rows.iter().flatten() {
+        let trimmed = field.trim();
+        let number = || matches!(parse_input(trimmed, sys).value, Value::Number(_));
+        if trimmed.contains(',') && comma_decimal_as_point(trimmed).is_some() && !number() {
+            comma = true;
+        } else if trimmed.rfind('.') > trimmed.find(',') && trimmed.contains(',') && number() {
+            return false;
+        }
+    }
+    comma
+}
+
 pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<Workbook, IoError> {
     read_csv_with_report(bytes, opts).map(|(wb, _)| wb)
 }
@@ -342,7 +396,10 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
         }
     };
     let (delim, quote) = stand_ins(body, delim, quote)?;
-    let date_columns = if opts.parse_values { infer_date_rules(&sample_records(body, delim, quote), opts.date_system) } else { vec![] };
+    let sample = if opts.parse_values { sample_records(body, delim, quote) } else { vec![] };
+    let date_columns = infer_date_rules(&sample, opts.date_system);
+    // A semicolon-separated file is usually written where the comma is the decimal separator.
+    let comma_decimals = delim == ';' && uses_comma_decimals(&sample, opts.date_system);
     let mut report = ReadReport::default();
     date_warnings(&date_columns, &mut report);
     let mut sheet = Sheet::new("Sheet1");
@@ -375,7 +432,10 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
             used = Some((r0, c0, row, c1));
             let cell = if opts.parse_values {
                 let rule = date_columns.get(col).map_or(DateRule::NoDates, |(rule, _)| *rule);
-                let p = read_field(&f, opts.date_system, rule);
+                let p = match comma_decimals.then(|| comma_decimal_as_point(&f)).flatten() {
+                    Some(point) => parse_input(&point, opts.date_system),
+                    None => read_field(&f, opts.date_system, rule),
+                };
                 let style = match p.format {
                     Some(code) => match fmt_cache.iter().find(|(c, _)| *c == code) {
                         Some((_, id)) => *id,
