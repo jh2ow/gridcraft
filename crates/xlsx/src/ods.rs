@@ -5,7 +5,11 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
-use gridcraft_model::{Cell, NumFmt, Sheet, StyleId, Workbook};
+use gridcraft_model::{Cell, NumFmt, Sheet, StyleId, Visibility, Workbook};
+use quick_xml::NsReader;
+use quick_xml::XmlVersion;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::ResolveResult;
 
 use crate::package::MAX_ENTRIES;
 use crate::read::SheetNames;
@@ -13,6 +17,9 @@ use crate::{IoError, ReadReport};
 
 const MIME: &[u8] = b"application/vnd.oasis.opendocument.spreadsheet";
 const MAX_SHEETS: usize = 1024;
+const NS_OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const NS_TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const NS_STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
 
 /// Reads only the small, exact mimetype entry, including when the ZIP uses compression.
 /// Looking at a filename or at arbitrary bytes inside the archive is not sufficient.
@@ -38,6 +45,10 @@ pub fn read_ods(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         return Err(IoError::Format("missing or invalid ODS mimetype".into()));
     }
     let book = craft_ods::read(bytes, &craft_ods::Options::default()).map_err(map_error)?;
+    // craft-ods doesn't report table styles; a second, light pass over content.xml finds the
+    // tables whose style hides them. It reads the tables craft-ods read (the top-level ones, in
+    // order); when the counts disagree, every sheet stays visible.
+    let hidden = hidden_tables(bytes).filter(|h| h.len() == book.sheets.len()).unwrap_or_default();
     if book.sheets.is_empty() {
         return Err(IoError::Format("ODS contains no worksheets".into()));
     }
@@ -55,13 +66,16 @@ pub fn read_ods(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut warned_rename = false;
     let mut warned_unavailable = false;
 
-    for src_sheet in book.sheets {
+    for (index, src_sheet) in book.sheets.into_iter().enumerate() {
         let mut name = names.unique(src_sheet.name.trim_matches('\''), wb.sheets.len());
         if wb.check_sheet_name(&name, None).is_err() {
             name = wb.next_sheet_name();
             names.insert(&name);
         }
         let mut sheet = Sheet::new(name);
+        if hidden.get(index).copied().unwrap_or(false) {
+            sheet.visibility = Visibility::Hidden;
+        }
         if !warned_rename && sheet.name != src_sheet.name {
             warned_rename = true;
             report.warn("Some ODS sheet names were shortened or renamed to valid, unique XLSX sheet names.");
@@ -111,7 +125,97 @@ pub fn read_ods(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
 
+    // A workbook shows at least one sheet, and opens on a visible one.
+    if wb.sheets.iter().all(|sh| sh.visibility != Visibility::Visible)
+        && let Some(first) = wb.sheet_mut(0)
+    {
+        first.visibility = Visibility::Visible;
+    }
+    if let Some(first_visible) = wb.sheets.iter().position(|sh| sh.visibility == Visibility::Visible) {
+        wb.set_active_sheet(first_visible);
+    }
+
     Ok((wb, report))
+}
+
+/// One flag per top-level table of content.xml, in order: whether its table style says
+/// `table:display="false"` (the sheet is hidden). `None` when content.xml can't be read again.
+fn hidden_tables(bytes: &[u8]) -> Option<Vec<bool>> {
+    #[derive(PartialEq)]
+    enum Open {
+        Spreadsheet,
+        TableStyle,
+        Other,
+    }
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let mut content = Vec::new();
+    zip.by_name("content.xml").ok()?.take(crate::package::MAX_PART).read_to_end(&mut content).ok()?;
+    let mut reader = NsReader::from_reader(content.as_slice());
+    let mut buf = Vec::new();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut style_name: Option<String> = None;
+    let mut hidden_styles: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tables: Vec<Option<String>> = Vec::new();
+    loop {
+        buf.clear();
+        let (namespace, event) = reader.read_resolved_event_into(&mut buf).ok()?;
+        let ns = match namespace {
+            ResolveResult::Bound(ns) => Some(ns.as_ref().to_string()),
+            _ => None,
+        };
+        let (start, empty) = match &event {
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
+            Event::End(_) => {
+                if stack.pop() == Some(Open::TableStyle) {
+                    style_name = None;
+                }
+                continue;
+            }
+            Event::Eof => break,
+            _ => continue,
+        };
+        let local = start.local_name();
+        let open = match (ns.as_deref(), local.as_ref()) {
+            (Some(NS_OFFICE), "spreadsheet") => Open::Spreadsheet,
+            (Some(NS_STYLE), "style") if attr(&reader, start, NS_STYLE, "family").as_deref() == Some("table") => {
+                if empty {
+                    continue;
+                }
+                style_name = attr(&reader, start, NS_STYLE, "name");
+                Open::TableStyle
+            }
+            (Some(NS_STYLE), "table-properties") => {
+                if stack.last() == Some(&Open::TableStyle)
+                    && attr(&reader, start, NS_TABLE, "display").as_deref() == Some("false")
+                    && let Some(name) = &style_name
+                {
+                    hidden_styles.insert(name.clone());
+                }
+                Open::Other
+            }
+            (Some(NS_TABLE), "table") => {
+                if stack.last() == Some(&Open::Spreadsheet) {
+                    tables.push(attr(&reader, start, NS_TABLE, "style-name"));
+                }
+                Open::Other
+            }
+            _ => Open::Other,
+        };
+        if !empty {
+            stack.push(open);
+        }
+    }
+    Some(tables.into_iter().map(|style| style.is_some_and(|s| hidden_styles.contains(&s))).collect())
+}
+
+/// The value of the attribute `local` in namespace `ns` on `e`.
+fn attr<R>(reader: &NsReader<R>, e: &BytesStart<'_>, ns: &str, local: &str) -> Option<String> {
+    e.attributes().with_checks(false).flatten().find_map(|a| {
+        let (bound, name) = reader.resolver().resolve_attribute(a.key);
+        let matches = matches!(bound, ResolveResult::Bound(b) if b.as_ref() == ns) && name.as_ref() == local;
+        matches.then(|| a.normalized_value(XmlVersion::Explicit1_0).map(|v| v.into_owned()).unwrap_or_else(|_| a.value.to_string()))
+    })
 }
 
 fn map_error(e: craft_ods::Error) -> IoError {

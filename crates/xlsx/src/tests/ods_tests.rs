@@ -1,6 +1,7 @@
 //! Original ODS packages assembled in Rust, not files from another spreadsheet application.
 
 use gridcraft_core::{CellRef, RangeRef, Value};
+use gridcraft_model::Visibility;
 
 use super::make_zip;
 use crate::{Format, IoError, read_ods, read_xlsx, sniff, write_xlsx};
@@ -122,6 +123,35 @@ fn ods_tables_are_the_only_sheets_with_unique_valid_names() {
     assert_eq!(names, ["Data", "data (2)", "ab"]);
     assert!(wb.sheets.iter().all(|s| s.value(CellRef::new(0, 0)) == Value::Number(1.0)));
     assert!(report.warnings.iter().any(|w| w.contains("renamed")));
+}
+
+/// A sheet hidden through its table style (`table:display="false"`) opens hidden; the workbook
+/// still shows a sheet and opens on a visible one. A non-table style with the same attribute, or a
+/// table style that shows the table, hides nothing.
+#[test]
+fn ods_hidden_tables_import_hidden() {
+    let styles = r#"<office:automatic-styles>
+        <style:style style:name="shown" style:family="table"><style:table-properties table:display="true"/></style:style>
+        <style:style style:name="gone" style:family="table"><style:table-properties table:display="false"/></style:style>
+        <style:style style:name="cellish" style:family="table-cell"><style:table-properties table:display="false"/></style:style>
+    </office:automatic-styles>"#;
+    let cell = r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#;
+    let build = |tables: &str| {
+        let xml = content(tables)
+            .replace(r#"xmlns:of="#, r#"xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:of="#)
+            .replace("<office:body>", &format!("{styles}<office:body>"));
+        make_zip(&[("mimetype", MIME), ("META-INF/manifest.xml", MANIFEST), ("content.xml", xml.as_bytes())])
+    };
+    let table = |name: &str, style: &str| format!(r#"<table:table table:name="{name}" table:style-name="{style}">{cell}</table:table>"#);
+    let tables = [table("Gone", "gone"), table("Shown", "shown"), table("Cellish", "cellish"), table("Also gone", "gone")].concat();
+    let (wb, _) = read_ods(&build(&tables)).unwrap();
+    let hidden: Vec<bool> = wb.sheets.iter().map(|s| s.visibility == Visibility::Hidden).collect();
+    assert_eq!(hidden, [true, false, false, true]);
+    assert_eq!(wb.sheets[wb.active_sheet()].visibility, Visibility::Visible, "the workbook opens on a visible sheet");
+
+    // Every table hidden: the first one is shown, so the workbook has a sheet to show.
+    let (wb, _) = read_ods(&build(&[table("A", "gone"), table("B", "gone")].concat())).unwrap();
+    assert!(wb.sheets.iter().any(|s| s.visibility == Visibility::Visible));
 }
 
 #[test]

@@ -324,6 +324,9 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             "'{name}' is a legacy binary file but not an Excel workbook (no workbook stream). GridCraft can't open it."
         )));
     }
+    if let Some(message) = unsupported_format(name, sniffed, bytes) {
+        return Err(EngineError::Other(message));
+    }
     // Content wins over the extension: an ODS or XLSB package is imported as what it is,
     // whatever it is called; the extension only decides when the bytes don't say.
     let import = match sniffed {
@@ -345,6 +348,8 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             .map_err(|e| {
                 EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
                     (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) => part_too_large_message(name, &part, size),
+                    // An Apple Numbers document under another name is a ZIP package too.
+                    _ if is_numbers_package(bytes) => numbers_message(name),
                     _ => format!("We can't open '{name}': {e}"),
                 })
             })?;
@@ -445,6 +450,72 @@ const HTML_SNIFF_BYTES: usize = 64 << 10;
 /// and extension don't match): the cells read like typed input (or as text with `csv_as_text`),
 /// header cells (`<th>`) are bold and centred, and the sheet takes the name the page gives it
 /// (`<x:Name>`) or the file's. `None` when the bytes aren't such a page.
+/// Bytes looked at to recognise a text format GridCraft doesn't read.
+const FORMAT_SNIFF_BYTES: usize = 4 << 10;
+
+/// The message for a file in a format GridCraft recognises but can't open, so it isn't shown as
+/// raw text or with a parser's error: an Excel 2003 XML spreadsheet, a DIF file or an Apple
+/// Numbers document. `None` for everything else.
+fn unsupported_format(name: &str, sniffed: gridcraft_xlsx::Format, bytes: &[u8]) -> Option<String> {
+    let ext = std::path::Path::new(name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let package = matches!(sniffed, gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb);
+    if ext.as_deref() == Some("numbers") && !package {
+        return Some(numbers_message(name));
+    }
+    if !matches!(sniffed, gridcraft_xlsx::Format::Csv) {
+        return None;
+    }
+    let head = gridcraft_xlsx::decode_text(bytes.get(..FORMAT_SNIFF_BYTES).unwrap_or(bytes));
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    if is_spreadsheet_xml(head) {
+        return Some(format!(
+            "'{name}' is an Excel 2003 XML spreadsheet, a format GridCraft can't open. Open it in the app that made it, save it as an Excel workbook (.xlsx), and open that file."
+        ));
+    }
+    if is_dif(head) || (ext.as_deref() == Some("dif") && !head.starts_with('<')) {
+        return Some(format!(
+            "'{name}' is a Data Interchange Format (DIF) file, a format GridCraft can't open. Open it in the app that made it, save it as an Excel workbook (.xlsx) or CSV, and open that file."
+        ));
+    }
+    None
+}
+
+fn numbers_message(name: &str) -> String {
+    format!("'{name}' is an Apple Numbers document, a format GridCraft can't open. In Numbers, export it to Excel (.xlsx) and open that file.")
+}
+
+/// An XML document whose root is SpreadsheetML 2003's `Workbook`: the processing instruction that
+/// names Excel, or the format's namespace on a `Workbook` element near the start.
+fn is_spreadsheet_xml(head: &str) -> bool {
+    if !head.starts_with("<?xml") && !head.starts_with('<') {
+        return false;
+    }
+    let lower = head.to_ascii_lowercase();
+    if lower.starts_with("<html") || lower.starts_with("<!doctype") {
+        return false;
+    }
+    let progid = lower.contains("<?mso-application") && lower.contains("progid=\"excel.sheet\"");
+    let workbook = (lower.contains("<workbook") || lower.contains(":workbook")) && lower.contains("urn:schemas-microsoft-com:office:spreadsheet");
+    progid || workbook
+}
+
+/// A Data Interchange Format header: a `TABLE` line, then its `0,<version>` line, then a quoted
+/// string line, with a `DATA` or `VECTORS`/`TUPLES` header item after it.
+fn is_dif(head: &str) -> bool {
+    let mut lines = head.lines().map(str::trim);
+    let table = lines.next() == Some("TABLE");
+    let version = lines.next().and_then(|l| l.strip_prefix("0,")).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    let title = lines.next().is_some_and(|l| l.starts_with('"'));
+    table && version && title && lines.any(|l| matches!(l, "DATA" | "VECTORS" | "TUPLES"))
+}
+
+/// A ZIP package laid out as an Apple Numbers document (`Index/…iwa` parts, or the older
+/// `index.xml.gz`); only looked for after the package failed to open as a workbook.
+fn is_numbers_package(bytes: &[u8]) -> bool {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    bytes.starts_with(b"PK") && (has(b"Index/Document.iwa") || has(b"index.xml.gz"))
+}
+
 fn read_html_table(name: &str, kind: Option<FileKind>, bytes: &[u8], csv_as_text: bool) -> Option<Result<(Workbook, Vec<String>)>> {
     // Every other text file (CSV, TSV, JSON) passes through here: look at the start only, and decode
     // the whole file once it is known to be a page within the size a text import takes.
